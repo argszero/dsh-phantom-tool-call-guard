@@ -67,6 +67,7 @@
   "scripts": {
     "build": "tsc",
     "pretest": "tsc",
+    "prepare": "tsc",
     "test": "node --test \"test/*.spec.mjs\"",
     "test:inject": "node scripts/inject-defects.mjs",
     "test:probe-lines": "node scripts/probe-lines.mjs",
