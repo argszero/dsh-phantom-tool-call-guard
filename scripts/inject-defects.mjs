@@ -332,6 +332,32 @@ const MUTATIONS = [
     file: 'src/config.ts',
     edits: [['    report: flag(config.report, defaultConfig.report),', '    report: true,']],
   },
+  {
+    // A hold and its negation are one character apart, and the inverted form
+    // strands every chunk of every stream: nothing is ever emitted. This arm
+    // exists because that defect was written, survived a read of the diff, and
+    // was only found by running the suite — which is what the arm keeps true.
+    name: 'stop: a chunk is held exactly when its decision is not deferred',
+    file: 'src/stream.ts',
+    edits: [['      slot.held = deferred', '      slot.held = !deferred']],
+  },
+  {
+    // `drop` is the arm that removes and `apply` is the permission to act.
+    // Removing in the measuring posture performs the deletion an operator asked
+    // only to measure — the one thing a measuring mount must never do.
+    name: 'stop: the drop arm removes the block while measuring',
+    file: 'src/stream.ts',
+    edits: [["      const removed = withheld && this.policy.apply", '      const removed = withheld']],
+  },
+  {
+    // A stream that announced `tool-calls` said the block *was* part of the
+    // answer. Withholding there deletes a call the model meant to make, which is
+    // the opposite of what this arm is for.
+    name: 'stop: a stream that announced tool-calls has its blocks withheld too',
+    file: 'src/stream.ts',
+    edits: [["      const withheld = !carriesToolCalls && this.policy.stop === 'drop' && decision !== 'suppress'",
+      "      const withheld = this.policy.stop === 'drop' && decision !== 'suppress'"]],
+  },
 ]
 
 const argv = process.argv.slice(2)

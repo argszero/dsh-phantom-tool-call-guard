@@ -80,6 +80,31 @@
  * driven by the *first* usable identity rather than by `block-end`: a long
  * streamed tool argument would otherwise arrive at the UI in one burst.
  *
+ * ## The third arm: a call in a stream that did not announce tool calls
+ *
+ * A block can be well-formed — a usable id, a real name — and still be a call
+ * the turn never made, because the loop dispatches from the assembled message
+ * and not from the finish reason:
+ *
+ * ```ts
+ * // packages/core/agent-loop/src/agent.ts
+ * if (finish.kind === 'max-tokens') return { kind: 'max-tokens' }
+ * const toolCalls = message.content.filter(block => block.type === 'tool-call')
+ * if (toolCalls.length === 0) return { kind: 'completed' }
+ * const result = await this.loopCtx.tools.execute({ calls: toolCalls, … })
+ * ```
+ *
+ * `max-tokens` is the only reason that returns before that filter, and an
+ * `error` stream throws earlier still. So a provider that streams a tool-call
+ * block and closes with `stop` (report #14810) has the call executed and the
+ * turn continued, when what the model said was that it had finished.
+ *
+ * This arm is decided by the terminal `finish` chunk, which is the last thing a
+ * stream says. That is why `drop` is the one posture that has to wait: every
+ * block that would survive is held until the reason arrives. `observe` needs no
+ * wait — it reports the same mismatch against blocks it has already emitted —
+ * and `off` does not account for the arm at all.
+ *
  * @module @argszero/dsh-phantom-tool-call-guard/stream
  */
 
@@ -110,6 +135,8 @@ export type Reason =
   | 'id-lost-at-close'
   /** No chunk ever stated an id, so the assembler's own `?? call-<index>` covers this block. */
   | 'id-never-arrived'
+  /** The stream carried a tool-call block but ended without announcing `tool-calls`. */
+  | 'finish-not-tool-calls'
 
 /** One decision, as the service and the log report it. */
 export interface Finding {
@@ -124,6 +151,21 @@ export interface Finding {
   /** The tool name the stream declared, when it declared one. */
   readonly name: string | undefined
 }
+
+/**
+ * What the gate does when a stream carries tool-call blocks and ends with a
+ * terminal reason that is not `tool-calls`.
+ *
+ * - `observe` (the default) counts the mismatch and emits the stream unchanged.
+ *   This is the posture an operator measures with before trusting a deletion:
+ *   the blocks themselves are still what the model produced.
+ * - `drop` withholds every tool-call block of such a stream, so nothing reaches
+ *   the message or the replay record and the turn completes as a plain answer.
+ *   It costs streaming: a block is held until the terminal `finish` arrives,
+ *   because the reason that decides it is the last chunk of the stream.
+ * - `off` does not account for this arm at all.
+ */
+export type StopPolicy = 'observe' | 'drop' | 'off'
 
 /** What the gate is allowed to do, and where it reports. */
 export interface Policy {
@@ -148,7 +190,17 @@ export interface Policy {
    * before/after comparison mean something.
    */
   readonly apply: boolean
-  /** Called once per tracked block, with the decision. */
+  /** What a tool-call block whose stream ends without `tool-calls` is decided to need. */
+  readonly stop: StopPolicy
+  /**
+   * Called once per decision, in the order the decisions were reached.
+   *
+   * A block can produce more than one. An identity that arrives and is then
+   * contradicted by its closing block is two true statements about two moments,
+   * and so is a block that settled normally in a stream whose terminal reason
+   * says it was never part of the answer — the counters count decisions, not
+   * blocks.
+   */
   readonly onFinding: (finding: Finding) => void
   /**
    * Called when this gate failed on one stream, once, after which every chunk of
@@ -223,6 +275,12 @@ function withId(chunk: StreamChunk, id: string): StreamChunk {
 export class ChunkGate {
   private readonly buffer: Slot[] = []
   private readonly tracked = new Map<number, Tracked>()
+  /** Blocks emitted in this stream, by index — the ones a non-`tool-calls` finish would strand. */
+  private readonly emitted = new Map<number, { name: string | undefined }>()
+  /** Decisions taken but withheld until the terminal `finish` names its reason. */
+  private readonly pending = new Map<number, { tracked: Tracked; decision: Verdict; reason: Reason; written: string | undefined }>()
+  /** Whether the terminal `finish` chunk has been seen. */
+  private ended = false
 
   /** @param policy - the configured decision and the finding sink. */
   constructor(private readonly policy: Policy) {}
@@ -313,10 +371,66 @@ export class ChunkGate {
         return
       }
 
+      case 'finish': {
+        this.ended = true
+        this.resolvePending(chunk.reason.kind === 'tool-calls')
+        this.reportStranded(chunk.reason.kind === 'tool-calls')
+        this.plain(chunk)
+        return
+      }
+
       default: {
         this.plain(chunk)
         return
       }
+    }
+  }
+
+  /**
+   * Release or delete the blocks kept for the terminal reason.
+   * @param carriesToolCalls - whether the stream announced `tool-calls`, which is
+   *   the only reason a tool-call block is legitimately part of the answer.
+   */
+  private resolvePending(carriesToolCalls: boolean): void {
+    const entries = [...this.pending.values()]
+    this.pending.clear()
+    for (const entry of entries) {
+      const { tracked, decision, reason, written } = entry
+      const withheld = !carriesToolCalls && this.policy.stop === 'drop' && decision !== 'suppress'
+      // The verdict is the measurement; `apply` is the permission to act on it.
+      // A measuring mount still reports what it *would* withhold, and the chunks
+      // leave the stream as they arrived — the same discipline `unnamed` follows,
+      // where an unapplied withholding is reported and not performed.
+      const removed = withheld && this.policy.apply
+      for (const slot of tracked.slots) {
+        slot.held = false
+        if (removed) slot.chunk = undefined
+      }
+      tracked.slots = []
+      tracked.held = false
+      if (withheld) {
+        this.report(tracked, 'suppress', 'finish-not-tool-calls', undefined)
+        continue
+      }
+      this.note(tracked, decision, written)
+      this.report(tracked, decision, reason, written)
+    }
+  }
+
+  /**
+   * Report the blocks this stream already emitted, when its terminal reason says
+   * they were never part of the answer.
+   *
+   * Only the measuring posture reports here: `drop` reports each block as it
+   * withholds it, and `off` reports nothing at all.
+   * @param carriesToolCalls - whether the stream announced `tool-calls`.
+   */
+  private reportStranded(carriesToolCalls: boolean): void {
+    if (carriesToolCalls || this.policy.stop !== 'observe') return
+    for (const [index, entry] of this.emitted) {
+      this.policy.onFinding({
+        index, verdict: 'suppress', reason: 'finish-not-tool-calls', written: undefined, name: entry.name,
+      })
     }
   }
 
@@ -342,6 +456,11 @@ export class ChunkGate {
    * be this plugin taking credit for core's own behaviour.
    */
   finish(): void {
+    // A stream that ended without a terminal `finish` chunk never named a
+    // reason, so nothing may be deleted on a guess: the blocks are released
+    // with the decision already taken for them.
+    this.ended = true
+    this.resolvePending(true)
     for (const tracked of [...this.tracked.values()]) {
       if (!tracked.held) continue
       const stated = tracked.stated
@@ -367,6 +486,8 @@ export class ChunkGate {
     }
     this.buffer.length = 0
     this.tracked.clear()
+    this.pending.clear()
+    this.emitted.clear()
     return out
   }
 
@@ -438,8 +559,13 @@ export class ChunkGate {
     stated: string | undefined = undefined,
   ): void {
     const written = decision === 'answer' ? stated ?? phantomId(tracked.index) : undefined
+    // A block that stays in the stream is exactly the block a `stop`-ending
+    // stream would strand, so dropping has to hold it until the reason arrives.
+    // The id rewrite is applied now — it is a property of this block alone —
+    // while the release waits for a chunk that has not arrived yet.
+    const deferred = this.policy.stop === 'drop' && !this.ended && decision !== 'suppress'
     for (const slot of tracked.slots) {
-      slot.held = false
+      slot.held = deferred
       if (!this.policy.apply) continue
       if (decision === 'suppress') {
         slot.chunk = undefined
@@ -447,9 +573,19 @@ export class ChunkGate {
       }
       if (written !== undefined && slot.chunk !== undefined) slot.chunk = withId(slot.chunk, written)
     }
+    if (deferred) {
+      this.pending.set(tracked.index, { tracked, decision, reason, written })
+      return
+    }
     tracked.slots = []
     tracked.held = false
+    this.note(tracked, decision, written)
     this.report(tracked, decision, reason, written)
+  }
+
+  /** Remember a block that stayed in the stream. */
+  private note(tracked: Tracked, decision: Verdict, _written: string | undefined): void {
+    if (decision !== 'suppress') this.emitted.set(tracked.index, { name: tracked.name })
   }
 
   /** Publish one decision. */

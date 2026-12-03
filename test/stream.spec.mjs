@@ -6,14 +6,16 @@
  * properties the rest of the package rests on: **order is preserved** and a held
  * block is never overtaken.
  *
- * ## Two fixtures, because there are two arms
+ * ## A fixture per arm, because the arms are independent
  *
- * A tool-call block can fail in two independent ways, and 0.2 decides them
- * differently: an empty **id** on a call that names a tool is repaired, and a
- * block that names **no tool** is withheld. So the phantom is split in two — a
- * named call with no id, and a block with neither — and every arm is asserted on
- * the fixture it is actually about. Running the id arm on the unnamed fixture
- * would measure the other arm and call it a pass.
+ * A tool-call block can fail in three independent ways: an empty **id** on a
+ * call that names a tool (repaired), a block that names **no tool** (withheld),
+ * and a call that is perfectly well-formed but arrives in a stream whose
+ * terminal reason says the turn was not about tool calls (reported, and withheld
+ * only under `stop: 'drop'`). So the phantom is split per arm — a named call
+ * with no id, a block with neither, and a complete call under a `stop` finish —
+ * and every arm is asserted on the fixture it is actually about. Running the id
+ * arm on the unnamed fixture would measure the other arm and call it a pass.
  *
  * @module test/stream.spec
  */
@@ -30,6 +32,7 @@ function gate(options = {}) {
   const instance = new ChunkGate({
     decision: options.decision ?? 'answer',
     unnamed: options.unnamed ?? 'suppress',
+    stop: options.stop ?? 'observe',
     apply: options.apply ?? true,
     onFinding: finding => { findings.push(finding) },
     onFailure: error => { failures.push(error) },
@@ -297,6 +300,81 @@ describe('ChunkGate: the measuring and suppressing postures', () => {
     assert.deepEqual(emitted, [leading, trailing])
     assert.deepEqual(findings.map(finding => [finding.verdict, finding.reason]), [['suppress', 'empty-id']])
     assert.equal(findings[0].written, undefined)
+  })
+})
+
+/**
+ * A well-formed call, and the finish of a turn that was not about tool calls:
+ * report #14810. Nothing about the block is wrong — the mismatch is between the
+ * block's presence and the reason the stream closed with.
+ */
+const CALL_UNDER_STOP = [
+  { type: 'block-start', index: 0, blockType: 'text' },
+  { type: 'text-delta', index: 0, text: 'Done.' },
+  { type: 'block-end', index: 0, block: { type: 'text', text: 'Done.' } },
+  { type: 'block-start', index: 1, blockType: 'tool-call' },
+  { type: 'tool-call-delta', index: 1, id: 'call-abc', name: 'read', argumentsDelta: '{}' },
+  { type: 'block-end', index: 1, block: { type: 'tool-call', id: 'call-abc', name: 'read', arguments: '{}' } },
+  { type: 'finish', reason: { kind: 'stop' } },
+]
+
+describe('ChunkGate: a tool call in a stream that did not announce tool-calls', () => {
+  it('reports the mismatch and emits the stream unchanged by default', () => {
+    const { emitted, findings } = run({}, CALL_UNDER_STOP)
+    // Two decisions, both true: the identity settled, and the stream's own last
+    // word says the call was never part of the answer.
+    assert.deepEqual(emitted, CALL_UNDER_STOP)
+    assert.deepEqual(
+      findings.map(finding => [finding.verdict, finding.reason]),
+      [['keep', 'identity-present'], ['suppress', 'finish-not-tool-calls']],
+    )
+    assert.equal(findings[1].name, 'read')
+    assert.equal(findings[1].written, undefined)
+  })
+
+  it('withholds the block under drop, and nothing else', () => {
+    const { emitted, findings } = run({ stop: 'drop' }, CALL_UNDER_STOP)
+    // The text the model produced and the reason it gave both survive; only the
+    // tool-call block leaves, and everything else keeps its order.
+    assert.deepEqual(emitted, [
+      { type: 'block-start', index: 0, blockType: 'text' },
+      { type: 'text-delta', index: 0, text: 'Done.' },
+      { type: 'block-end', index: 0, block: { type: 'text', text: 'Done.' } },
+      { type: 'finish', reason: { kind: 'stop' } },
+    ])
+    assert.deepEqual(findings.map(finding => [finding.verdict, finding.reason]), [['suppress', 'finish-not-tool-calls']])
+  })
+
+  it('keeps the block when the stream does announce tool-calls', () => {
+    const chunks = [...CALL_UNDER_STOP.slice(0, 6), { type: 'finish', reason: { kind: 'tool-calls' } }]
+    const { emitted, findings } = run({ stop: 'drop' }, chunks)
+    assert.deepEqual(emitted, chunks)
+    assert.deepEqual(findings.map(finding => [finding.verdict, finding.reason]), [['keep', 'identity-present']])
+  })
+
+  it('reports what it would withhold without withholding it while measuring', () => {
+    // `apply: false` is the measuring posture, and a deletion is the one thing it
+    // must never perform — this arm's included.
+    const { emitted, findings } = run({ stop: 'drop', apply: false }, CALL_UNDER_STOP)
+    assert.deepEqual(emitted, CALL_UNDER_STOP)
+    assert.deepEqual(findings.map(finding => [finding.verdict, finding.reason]), [['suppress', 'finish-not-tool-calls']])
+  })
+
+  it('does not account for this arm when it is off', () => {
+    const { emitted, findings } = run({ stop: 'off' }, CALL_UNDER_STOP)
+    assert.deepEqual(emitted, CALL_UNDER_STOP)
+    // The identity arm still decides as usual; only the terminal-reason arm is
+    // unaccounted.
+    assert.deepEqual(findings.map(finding => finding.reason), ['identity-present'])
+  })
+
+  it('releases the block when the stream ended without ever naming a reason', () => {
+    // Nothing may be withheld on a guess: a truncated stream never said the call
+    // was not part of the answer, so `drop` lets it through.
+    const chunks = CALL_UNDER_STOP.slice(0, 6)
+    const { emitted, findings } = run({ stop: 'drop' }, chunks)
+    assert.deepEqual(emitted, chunks)
+    assert.deepEqual(findings.map(finding => [finding.verdict, finding.reason]), [['keep', 'identity-present']])
   })
 })
 

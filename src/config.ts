@@ -1,13 +1,18 @@
 /**
  * Configuration, normalized once at mount.
  *
- * The knobs are the four questions an operator actually asks about a plugin
+ * The knobs are the five questions an operator actually asks about a plugin
  * that rewrites a model's output stream: *which repair do you want* (`mode`),
- * *and what about a call that names no tool* (`unnamed`), *what did you do*
- * (`report`), and *how much of that can I read back* (`historyLimit`).
+ * *and what about a call that names no tool* (`unnamed`), *and a call in a turn
+ * that was not about tool calls* (`stop`), *what did you do* (`report`), and
+ * *how much of that can I read back* (`historyLimit`).
  *
  * @module @argszero/dsh-phantom-tool-call-guard/config
  */
+
+import type { StopPolicy } from './stream.ts'
+
+export type { StopPolicy } from './stream.ts'
 
 /**
  * What the plugin does with a tool-call block whose identity is empty.
@@ -45,6 +50,8 @@ export interface Config {
   readonly mode?: GuardMode
   /** What to do with a tool-call block that names no tool. */
   readonly unnamed?: UnnamedPolicy
+  /** What to do with a tool-call block in a stream that did not announce `tool-calls`. */
+  readonly stop?: StopPolicy
   /** Log one line per decision at `info`. */
   readonly report?: boolean
   /** How many recent decisions `snapshot()` keeps. `0` keeps none. */
@@ -55,6 +62,7 @@ export interface Config {
 export interface Settings {
   readonly mode: GuardMode
   readonly unnamed: UnnamedPolicy
+  readonly stop: StopPolicy
   readonly report: boolean
   readonly historyLimit: number
 }
@@ -89,6 +97,7 @@ export interface Settings {
 export const defaultConfig: Required<Config> = {
   mode: 'answer',
   unnamed: 'suppress',
+  stop: 'observe',
   report: true,
   historyLimit: 20,
 }
@@ -132,6 +141,22 @@ function unnamed(value: UnnamedPolicy | undefined): UnnamedPolicy {
 }
 
 /**
+ * Resolve a `stop` policy, keeping only the three spellings this plugin implements.
+ *
+ * Absent takes `observe`, and so does an unrecognised spelling: this arm acts on
+ * the **terminal** chunk, so a mount that acts is also a mount that holds every
+ * tool call until the stream ends. A setting nobody wrote correctly must never
+ * buy that cost, nor withhold a call the model really made.
+ * @param value - the configured policy, if any.
+ * @returns the configured policy, the default when absent, or `observe` for anything unrecognised.
+ */
+function stop(value: StopPolicy | undefined): StopPolicy {
+  if (value === undefined) return defaultConfig.stop
+  if (value === 'observe' || value === 'drop' || value === 'off') return value
+  return 'observe'
+}
+
+/**
  * Resolve a user configuration into the settings the plugin runs with.
  * @param config - the configuration as mounted, possibly empty.
  * @returns every setting, with defaults applied.
@@ -140,6 +165,7 @@ export function normalizeConfig(config: Config): Settings {
   return {
     mode: mode(config.mode),
     unnamed: unnamed(config.unnamed),
+    stop: stop(config.stop),
     report: flag(config.report, defaultConfig.report),
     historyLimit: count(config.historyLimit, defaultConfig.historyLimit, 512),
   }

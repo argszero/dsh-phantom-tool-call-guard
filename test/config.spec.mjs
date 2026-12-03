@@ -12,8 +12,8 @@ import { defaultConfig, normalizeConfig } from '../lib/config.js'
 
 describe('normalizeConfig', () => {
   it('resolves every default from an empty configuration', () => {
-    assert.deepEqual(normalizeConfig({}), { mode: 'answer', unnamed: 'suppress', report: true, historyLimit: 20 })
-    assert.deepEqual(defaultConfig, { mode: 'answer', unnamed: 'suppress', report: true, historyLimit: 20 })
+    assert.deepEqual(normalizeConfig({}), { mode: 'answer', unnamed: 'suppress', stop: 'observe', report: true, historyLimit: 20 })
+    assert.deepEqual(defaultConfig, { mode: 'answer', unnamed: 'suppress', stop: 'observe', report: true, historyLimit: 20 })
   })
 
   it('keeps the two spellings it implements for an unnamed call', () => {
@@ -28,6 +28,21 @@ describe('normalizeConfig', () => {
     assert.equal(normalizeConfig({}).unnamed, 'suppress')
     assert.equal(normalizeConfig({ unnamed: 'drop' }).unnamed, 'keep')
     assert.equal(normalizeConfig({ unnamed: '' }).unnamed, 'keep')
+  })
+
+  it('counts a tool call in a stream that did not announce tool-calls, and withholds nothing by default', () => {
+    // This arm decides on the terminal chunk, so acting also means holding every
+    // tool call until the stream ends. An operator opts into that; the default is
+    // the posture that costs nothing.
+    assert.equal(normalizeConfig({}).stop, 'observe')
+    assert.equal(normalizeConfig({ stop: 'observe' }).stop, 'observe')
+    assert.equal(normalizeConfig({ stop: 'drop' }).stop, 'drop')
+    assert.equal(normalizeConfig({ stop: 'off' }).stop, 'off')
+  })
+
+  it('falls back to counting for a stop spelling it does not implement', () => {
+    assert.equal(normalizeConfig({ stop: 'suppress' }).stop, 'observe')
+    assert.equal(normalizeConfig({ stop: '' }).stop, 'observe')
   })
 
   it('keeps every mode it implements', () => {
