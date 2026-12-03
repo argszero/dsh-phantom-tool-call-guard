@@ -41,6 +41,18 @@
  * a waterfall's position is part of its meaning, and the repair must be the last
  * transformation before the consumer, not one an outer layer can undo.
  *
+ * ## The third arm
+ *
+ * A block can be well-formed and still be a call the turn did not make, because
+ * the loop dispatches from the assembled message and not from the finish reason:
+ * in `agent.ts` only `max-tokens` returns before
+ * `message.content.filter(block => block.type === 'tool-call')`, and an error
+ * stream throws before that. A provider that streams a tool-call block and
+ * closes with `stop` (report #14810) therefore has that call executed and the
+ * turn continued. `stop` counts the mismatch by default and withholds the block
+ * under `drop`; it is opt-in because the terminal reason is the last chunk of
+ * the stream, so acting means holding every such block until then.
+ *
  * ## What it does not claim
  *
  * It is **preventive, not curative**. A session whose `tool/call` already landed
@@ -78,7 +90,7 @@ export const inject = ['llm']
 
 export type { Config, GuardMode, Settings, UnnamedPolicy } from './config.ts'
 export { defaultConfig, normalizeConfig } from './config.ts'
-export type { Finding, Policy, Reason, Verdict } from './stream.ts'
+export type { Finding, Policy, Reason, StopPolicy, Verdict } from './stream.ts'
 export { ChunkGate, guardChunks, phantomId } from './stream.ts'
 
 /** Every verdict a finding can carry. */
@@ -91,6 +103,7 @@ export const REASONS: readonly Reason[] = [
   'empty-id',
   'id-lost-at-close',
   'id-never-arrived',
+  'finish-not-tool-calls',
 ]
 
 /** One decision, kept for the bounded history. */
@@ -169,6 +182,7 @@ function blindSpots(): string[] {
     'A name the deltas stated and the closing block drops is not restored, unlike an id. The closing block is what the assembler uses, and no shipped adapter drops a name it had already stated — pi-ai yields the same tool-call object at start and close.',
     'Only layers mounted below this plugin are covered: a listener registered with `prepend` after this one runs outside it, so the repair it sees is not the stream the consumer receives.',
     '`observe` applies nothing. It decides, counts and reports exactly as `answer` would, so the two runs differ in nothing but the emitted stream.',
+    '`stop: \'drop\'` can only decide at the terminal chunk, so it holds every tool-call block until `finish` arrives: the calls it keeps reach the consumer in one burst at the end instead of as they stream.',
     'A stream the consumer abandons (an abort, a `break`) releases nothing: the chunks of a block still held are dropped with it. That is safe because the harness discards the tool calls of an interrupted attempt, and it means an interrupted turn neither needs nor gets a repair.',
     'A block whose stream never closed is left to the assembler and the truncation path: neither its id nor its name is decided, because a stream that ended mid-block never stated what it meant.',
     'The minted id is `call-phantom-<index>`, unique within a stream. Two *attempts* in one session can mint the same id; that is harmless unless the earlier attempt\'s `tool/result` never landed, in which case the id stays advertised-unsettled and only a whole-log relationship check would notice.',
@@ -197,10 +211,11 @@ function zeroCounters(): {
  * the deployment is measuring, and one reading `wrote` knows a durable record
  * was changed by this plugin.
  * @param finding - the decision.
- * @param mode - the mode that produced it.
+ * @param settings - the configuration that produced it.
  * @returns the sentence, without the plugin prefix.
  */
-function sentence(finding: Finding, mode: GuardMode): string {
+function sentence(finding: Finding, settings: Settings): string {
+  const mode = settings.mode
   const name = finding.name === undefined || finding.name.length === 0
     ? 'a call with no name'
     : `"${finding.name}"`
@@ -225,6 +240,15 @@ function sentence(finding: Finding, mode: GuardMode): string {
           : `index ${finding.index} (${name}) lost its id at the closing block; restored "${finding.written ?? ''}"`
     case 'id-never-arrived':
       return `index ${finding.index} (${name}) never stated an id; left alone — the assembler's own fallback covers it`
+    case 'finish-not-tool-calls': {
+      // This arm acts on its own knob as well as on `mode`, so `mode` alone
+      // cannot say whether the block was removed: only `drop` with an applying
+      // mount does that, and everything else is measuring.
+      const acted = mode !== 'observe' && settings.stop === 'drop'
+      return acted
+        ? `index ${finding.index} (${name}) carried a tool call in a stream that did not announce tool-calls; dropped the block so the loop has no call to dispatch`
+        : `index ${finding.index} (${name}) carried a tool call in a stream that did not announce tool-calls; would drop the block`
+    }
     case 'identity-present':
       return `index ${finding.index} (${name}) stated an id`
   }
@@ -292,6 +316,7 @@ export function apply(ctx: Context, config: Config = {}): void {
       // emitted stream as the only difference.
       decision: settings.mode === 'suppress' ? 'suppress' : 'answer',
       unnamed: settings.unnamed,
+      stop: settings.stop,
       apply: settings.mode !== 'observe',
       onFinding: (finding) => {
         counters.verdicts[finding.verdict] += 1
@@ -307,7 +332,7 @@ export function apply(ctx: Context, config: Config = {}): void {
           written: finding.written,
           name: finding.name,
         })
-        const line = `phantom-tool-call-guard: ${sentence(finding, settings.mode)}`
+        const line = `phantom-tool-call-guard: ${sentence(finding, settings)}`
         if (finding.reason === 'id-never-arrived') ctx.logger.debug(line)
         else ctx.logger.info(line)
       },

@@ -10,14 +10,17 @@ format v4 tool/result at seq N requires toolCallId matching its tool source
 for a tool call the model advertised with **no identity at all** — an empty `id`
 and an empty `name` at the tail of a turn.
 
-Two reports, one seam:
+Three reports, one seam:
 [#9215](https://github.com/deepseek-ai/deepseek-harness/discussions/9215) —
 *"an empty-identity phantom tool call is written, its result can never validate,
-and the session never recovers"* — and
+and the session never recovers"* —
 [#13945](https://github.com/deepseek-ai/deepseek-harness/discussions/13945),
 which found the other half: a call with a **usable id and no name** passes every
 boundary this harness has, and a strict provider then refuses every later turn
-that replays it.
+that replays it — and
+[#14810](https://github.com/deepseek-ai/deepseek-harness/discussions/14810),
+where the call itself is well-formed and the *turn* is the problem: the model
+closed with `stop` and its tool call was executed anyway.
 
 ## The problem
 
@@ -89,6 +92,34 @@ once — the same stream feeds both — so there is nothing left for a strict
 provider to reject. The turn survives: `agent-loop` returns
 `{ kind: 'completed' }` for an assistant message with no tool-call block.
 
+### A third shape: a call in a turn that was not about tool calls
+
+The two halves above are about a block's *identity*. A block can carry a
+perfectly good identity and still be a call the turn never made, because the loop
+dispatches from the assembled message rather than from the finish reason:
+
+```ts
+// packages/core/agent-loop/src/agent.ts
+if (finish.kind === 'max-tokens') return { kind: 'max-tokens' }
+const toolCalls = message.content.filter(block => block.type === 'tool-call')
+if (toolCalls.length === 0) return { kind: 'completed' }
+const result = await this.loopCtx.tools.execute({ calls: toolCalls, … })
+```
+
+`max-tokens` is the only reason that returns before that filter, and an `error`
+stream throws earlier still. So a provider that streams a tool-call block and
+closes with `stop` — [#14810](https://github.com/deepseek-ai/deepseek-harness/discussions/14810)
+— has that call executed and the turn continued, when what the model said was
+that it had finished.
+
+This arm is additive and opt-in rather than a change of posture. `stop:
+'observe'` (the default) counts the mismatch and emits the stream unchanged;
+`stop: 'drop'` withholds every tool-call block of such a stream, so the turn ends
+as the plain answer it claimed to be. It is opt-in because the evidence is the
+**last** chunk of the stream: a withholding can only be decided once the finish
+reason has arrived, so a `drop` mount buffers the calls it would otherwise
+stream.
+
 ## What this plugin does
 
 It repairs the identity on the **response side of the `llm/stream` waterfall** —
@@ -146,7 +177,7 @@ provider's own would be a lie about provenance.
 ## Install
 
 ```sh
-npm install @argszero/dsh-phantom-tool-call-guard@0.2.0
+npm install @argszero/dsh-phantom-tool-call-guard@0.3.0
 ```
 
 Then mount it. The package ships a bundle patch
@@ -182,13 +213,13 @@ guard.snapshot()
 ```jsonc
 {
   "mode": "observe",
-  "settings": { "mode": "observe", "unnamed": "suppress", "report": true, "historyLimit": 20 },
+  "settings": { "mode": "observe", "unnamed": "suppress", "stop": "observe", "report": true, "historyLimit": 20 },
   "counters": {
     "streams": 41, "errors": 0,
     "verdicts": { "keep": 37, "answer": 3, "suppress": 1 },
     "reasons": {
       "identity-present": 35, "empty-name": 1, "empty-id": 3,
-      "id-lost-at-close": 0, "id-never-arrived": 0
+      "id-lost-at-close": 0, "id-never-arrived": 0, "finish-not-tool-calls": 0
     }
   },
   "recent": [
@@ -223,6 +254,7 @@ identical in a log.
 |---|---|---|
 | `mode` | `'answer'` | `answer` supplies the missing id so the call becomes answerable; `suppress` drops the block instead; `observe` counts the same decisions and emits the stream unchanged; `off` installs no listener at all |
 | `unnamed` | `'suppress'` | what happens to a block that names no tool: `suppress` withholds it, `keep` leaves it exactly as the model produced it (the 0.1.1 posture) |
+| `stop` | `'observe'` | what happens when a stream carries a tool-call block and ends without announcing `tool-calls` (#14810): `observe` counts the mismatch and emits the stream unchanged; `drop` withholds those blocks, so the turn ends as the plain answer it claimed to be; `off` does not account for this arm at all |
 | `report` | `true` | log one line per decision, with the verb the mode earns (`would write` / `wrote` / `dropped`) |
 | `historyLimit` | `20` | how many recent decisions `snapshot()` keeps (`0`…`512`); `0` keeps none while still counting |
 
@@ -316,6 +348,10 @@ that failed to load.
   one last. The suite pins both directions.
 - **`observe` applies nothing.** It decides, counts and reports exactly as
   `answer` would, so the two runs differ in nothing but the emitted stream.
+- **`stop: 'drop'` buffers the calls it keeps.** The decision rests on the last
+  chunk of the stream, so under `drop` every tool-call block is held until
+  `finish` arrives and reaches the consumer in one burst. `observe` does not
+  wait: it reports the same mismatch against blocks it has already emitted.
 - **An abandoned stream releases nothing.** If the consumer breaks out of the
   loop — an abort, an interrupt — the chunks of a block still held are dropped
   with it. That is safe, because the harness discards the tool calls of an
@@ -377,9 +413,10 @@ The integration suite does not simulate the seam. It builds a real Cordis
 context, mounts a real `LlmRuntime` with a real adapter, and drives a real chunk
 stream through the **real** `llm/stream` waterfall.
 
-The two arms are measured on separate fixtures, because they are separate
-failures: an *id-lost* call that names a tool, and a block that names none. The
-control arm runs each through the same dispatch with the plugin absent — the
+The arms are measured on separate fixtures, because they are separate failures:
+an *id-lost* call that names a tool, a block that names none, and a well-formed
+call in a stream that closed with `stop`. The control arm runs each through the
+same dispatch with the plugin absent — the
 first has its `tool/result` refused (`requires toolCallId matching its tool
 source`), and the second is proven to pass every boundary in the harness, which
 is the point of #13945. The guarded arm's first call carries an id and is

@@ -348,6 +348,59 @@ describe('suppress removes the call instead of naming it', () => {
   })
 })
 
+describe('a tool call in a stream that did not announce tool-calls', () => {
+  /** A well-formed call whose turn closed with `stop` — report #14810. */
+  const CALL_UNDER_STOP = [
+    { type: 'block-start', index: 1, blockType: 'tool-call' },
+    { type: 'tool-call-delta', index: 1, id: 'call-abc', name: 'read', argumentsDelta: '{}' },
+    { type: 'block-end', index: 1, block: { type: 'tool-call', id: 'call-abc', name: 'read', arguments: '{}' } },
+    { type: 'finish', reason: { kind: 'stop' } },
+  ]
+
+  it('counts the mismatch by default and leaves the call in the stream', async () => {
+    const control = await world({ plugin: false })
+    const unrepaired = await run(control, CALL_UNDER_STOP)
+    const harness = await world()
+    const observed = await run(harness, CALL_UNDER_STOP)
+    // The default changes nothing about the stream: what an operator measures is
+    // exactly what the harness would have dispatched.
+    assert.deepEqual(observed.emitted, unrepaired.emitted)
+    assert.equal(observed.block.id, 'call-abc')
+    const snapshot = service(harness).snapshot()
+    assert.equal(snapshot.settings.stop, 'observe')
+    assert.equal(snapshot.counters.reasons['finish-not-tool-calls'], 1)
+    assert.match(logText(harness.logged), /did not announce tool-calls; would drop the block/)
+    await control.dispose()
+    await harness.dispose()
+  })
+
+  it('withholds the call under stop: drop, so the loop has nothing to dispatch', async () => {
+    const harness = await world({ config: { stop: 'drop' } })
+    const emitted = await collect(harness.stream(CALL_UNDER_STOP))
+    // No tool-call block survives to be assembled, which is what `agent.ts`
+    // filters before `tools.execute`: the turn ends as the plain answer it
+    // claimed to be.
+    assert.deepEqual(toolCalls(emitted), [])
+    assert.deepEqual(emitted, [{ type: 'finish', reason: { kind: 'stop' } }])
+    const snapshot = service(harness).snapshot()
+    assert.deepEqual(snapshot.counters.verdicts, { keep: 0, answer: 0, suppress: 1 })
+    assert.equal(snapshot.counters.reasons['finish-not-tool-calls'], 1)
+    assert.match(logText(harness.logged), /dropped the block so the loop has no call to dispatch/)
+    await harness.dispose()
+  })
+
+  it('leaves a call alone when its stream does announce tool-calls', async () => {
+    const harness = await world({ config: { stop: 'drop' } })
+    const { block, row } = await run(harness, ORDINARY)
+    assert.equal(block.id, 'call-abc')
+    assert.deepEqual(row, { admitted: true })
+    const counters = service(harness).snapshot().counters
+    assert.equal(counters.reasons['finish-not-tool-calls'], 0)
+    assert.equal(counters.verdicts.keep, 1)
+    await harness.dispose()
+  })
+})
+
 describe('off installs no listener', () => {
   it('emits the unrepaired stream and still provides the service', async () => {
     const control = await world({ plugin: false })
@@ -477,7 +530,7 @@ describe('the service', () => {
     // A reason missing from the counter block is a decision nobody can see, which
     // is why the block is built from the exported list rather than by hand.
     assert.deepEqual(Object.keys(reasons).sort(), [
-      'empty-id', 'empty-name', 'id-lost-at-close', 'id-never-arrived', 'identity-present',
+      'empty-id', 'empty-name', 'finish-not-tool-calls', 'id-lost-at-close', 'id-never-arrived', 'identity-present',
     ])
     assert.equal(reasons['empty-id'], 1)
     assert.equal(reasons['empty-name'], 1)
