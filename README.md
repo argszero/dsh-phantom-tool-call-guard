@@ -176,9 +176,13 @@ provider's own would be a lie about provenance.
 
 ## Install
 
+The registry does not carry this line — it still serves `0.1.1` — so install the tag:
+
 ```sh
-npm install @argszero/dsh-phantom-tool-call-guard@0.3.0
+npm install github:argszero/dsh-phantom-tool-call-guard#v0.3.2
 ```
+
+The compiled `lib/` is committed, so that install needs no build step and no permission to run one. Two releases got this wrong and both are worth naming, because the failure is silent about its cause: `0.3.0` declared a `prepare` hook, which npm runs and pnpm refuses outright (`ERR_PNPM_GIT_DEP_PREPARE_NOT_ALLOWED`) — and `dsh plugin add` installs with pnpm, so the plugin manager could not install it at all; `0.3.1` carried the committed build but still named `0.3.0` in this section. Use `v0.3.2` or later.
 
 Then mount it. The package ships a bundle patch
 (`dsh.bundle.patch: ./cordis.patch.yml`), so a deployment that follows the
